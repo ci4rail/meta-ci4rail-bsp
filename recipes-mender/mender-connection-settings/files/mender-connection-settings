@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+"""Write Mender's fallback configuration from the os-customization's connection settings.
+
+The Core OS carries no Mender connection settings. An os-customization may provide
+them in /etc/ci4rail/mender/connection.json. On every boot this program rewrites
+/data/mender/mender.conf from that file, before the Mender daemons start:
+
+- valid settings: they are written and the enable flag is created
+- no file, or exactly {}: {} is written, no flag (deliberately no server)
+- invalid file: {} is written, no flag, an error is reported (exit 1)
+
+The Mender daemons only start while the enable flag exists.
+"""
+import argparse
+import json
+import os
+import sys
+import tempfile
+
+SOURCE = "/etc/ci4rail/mender/connection.json"
+TARGET = "/data/mender/mender.conf"
+FLAG = "/run/ci4rail-mender/enabled"
+
+INTERVALS = ("UpdatePollIntervalSeconds", "InventoryPollIntervalSeconds",
+             "RetryPollIntervalSeconds")
+ALLOWED = ("ServerURL", "Servers", "TenantToken") + INTERVALS
+
+
+class InvalidSettings(Exception):
+    pass
+
+
+def _object(pairs):
+    seen = set()
+    for key, _ in pairs:
+        if key.lower() in seen:
+            raise InvalidSettings(f"duplicate property {key!r} (case insensitive)")
+        seen.add(key.lower())
+    return dict(pairs)
+
+
+def _url(value, where):
+    if not isinstance(value, str) or not value.startswith(("https://", "http://")):
+        raise InvalidSettings(f"{where} must be an http(s) URL")
+
+
+def validate(text):
+    """Return the connection settings in text; {} means no server."""
+    try:
+        settings = json.loads(text, object_pairs_hook=_object)
+    except ValueError as error:
+        raise InvalidSettings(f"malformed JSON: {error}") from None
+    if not isinstance(settings, dict):
+        raise InvalidSettings("top level must be a JSON object")
+    if not settings:
+        return {}
+    unknown = sorted(set(settings) - set(ALLOWED))
+    if unknown:
+        raise InvalidSettings(f"properties not allowed: {', '.join(unknown)} "
+                              f"(allowed: {', '.join(ALLOWED)})")
+    if ("ServerURL" in settings) == ("Servers" in settings):
+        raise InvalidSettings("exactly one of ServerURL and Servers is required")
+    if "ServerURL" in settings:
+        _url(settings["ServerURL"], "ServerURL")
+    else:
+        servers = settings["Servers"]
+        if not isinstance(servers, list) or not servers:
+            raise InvalidSettings("Servers must be a non-empty list")
+        for server in servers:
+            if not isinstance(server, dict) or set(server) != {"ServerURL"}:
+                raise InvalidSettings('each Servers entry must be {"ServerURL": "<url>"}')
+            _url(server["ServerURL"], "Servers[].ServerURL")
+    if "TenantToken" in settings and not (isinstance(settings["TenantToken"], str)
+                                          and settings["TenantToken"]):
+        raise InvalidSettings("TenantToken must be a non-empty string")
+    for key in INTERVALS:
+        value = settings.get(key)
+        if key in settings and (type(value) is not int or value <= 0):
+            raise InvalidSettings(f"{key} must be a positive integer")
+    return settings
+
+
+def read_settings(source):
+    """Return (settings, error). A missing source means no server, not an error."""
+    if os.path.islink(source):
+        return {}, f"{source} must not be a symlink"
+    try:
+        with open(source, encoding="utf-8") as stream:
+            text = stream.read()
+    except FileNotFoundError:
+        return {}, None
+    except (OSError, UnicodeDecodeError) as error:
+        return {}, f"cannot read {source}: {error}"
+    try:
+        return validate(text), None
+    except InvalidSettings as error:
+        return {}, f"{source}: {error}"
+
+
+def write_target(target, settings):
+    content = json.dumps(settings, indent=4, sort_keys=True) + "\n"
+    if not os.path.islink(target):
+        try:
+            with open(target, encoding="utf-8") as stream:
+                if stream.read() == content and (os.stat(target).st_mode & 0o777) == 0o600:
+                    return
+        except (OSError, UnicodeDecodeError):
+            pass
+    directory = os.path.dirname(target)
+    os.makedirs(directory, exist_ok=True)
+    handle, temporary = tempfile.mkstemp(dir=directory, prefix=".mender.conf.")
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as stream:
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(temporary, 0o600)
+        os.replace(temporary, target)
+    except BaseException:
+        os.unlink(temporary)
+        raise
+    descriptor = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--source", default=SOURCE)
+    parser.add_argument("--target", default=TARGET)
+    parser.add_argument("--flag", default=FLAG)
+    args = parser.parse_args(argv)
+
+    if os.path.lexists(args.flag):
+        os.unlink(args.flag)
+    settings, error = read_settings(args.source)
+    write_target(args.target, settings)
+    if error:
+        print(f"Mender server connection disabled: {error}", file=sys.stderr)
+        return 1
+    if not settings:
+        print("No Mender connection settings: Mender server connection disabled")
+        return 0
+    os.makedirs(os.path.dirname(args.flag), exist_ok=True)
+    with open(args.flag, "w", encoding="utf-8"):
+        pass
+    print("Mender connection settings applied")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

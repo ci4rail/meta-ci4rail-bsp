@@ -120,6 +120,7 @@ IMAGE_INSTALL += "\
                   scheduled-reboot \
                   mender-docker-compose \
                   mender-bootfit-rootfs \
+                  mender-connection-settings \
                   ee-inv \
                   python3-modules \
                   python3-venv \

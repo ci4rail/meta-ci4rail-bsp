@@ -1,0 +1,14 @@
+[Unit]
+Description=Apply Mender connection settings from the os-customization
+Documentation=file:///etc/ci4rail/mender/connection.json
+RequiresMountsFor=/data/mender
+After=mender-data-dir.service
+Before=mender-authd.service mender-updated.service mender-connect.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/libexec/ci4rail/mender-connection-settings
+
+[Install]
+WantedBy=multi-user.target
