@@ -12,6 +12,12 @@ MENDER_FLASH="${MENDER_FLASH:-mender-flash}"
 BOOTFIT_MOUNTPOINT="${FILES}/tmp/bootfit-mount"
 BOOTFIT_MOUNTED=0
 
+# Commit gating (ADR 0002): commit only once the Health monitor reports every Critical service
+# healthy. Fixed in the Core OS on purpose: neither the deadline nor the query is configurable.
+HEALTH_STATUS=/usr/bin/ci4rail-health-status
+HEALTH_COMMIT_DEADLINE_SECONDS=600
+HEALTH_POLL_SECONDS=10
+
 fail() {
     echo "bootfit-rootfs: $*" >&2
     exit 1
@@ -221,6 +227,20 @@ ${BOOTCOUNT_ENV}=0
 EOF
 }
 
+uptime_seconds() {
+    read -r uptime _ < /proc/uptime
+    printf '%s\n' "${uptime%%.*}"
+}
+
+wait_until_healthy() {
+    deadline=$(( $(uptime_seconds) + HEALTH_COMMIT_DEADLINE_SECONDS ))
+    while ! reason="$("${HEALTH_STATUS}" 2>&1)"; do
+        test "$(uptime_seconds)" -lt "${deadline}" ||
+            fail "Critical services not healthy within ${HEALTH_COMMIT_DEADLINE_SECONDS} s, not committing: ${reason}"
+        sleep "${HEALTH_POLL_SECONDS}"
+    done
+}
+
 verify_dm_verity_root() {
     test "${REQUIRE_DM_VERITY_ROOT}" = "1" || return 0
     root_source="$(findmnt -n -o SOURCE / 2>/dev/null || true)"
@@ -295,6 +315,7 @@ case "${STATE}" in
         verify_dm_verity_root
         test "$(env_value "${UPGRADE_ENV}")" = "1" ||
             fail "${UPGRADE_ENV} is not set while committing"
+        wait_until_healthy
         "${SETENV}" "${UPGRADE_ENV}" 0
         ;;
 
