@@ -1,0 +1,24 @@
+[Unit]
+Description=Ci4Rail Health monitor of the Critical services
+Documentation=https://github.com/ci4rail/yocto-images/blob/scarthgap/docs/adr/0002-watchdog-and-health-concept.md
+After=dbus.service
+# Deliberately no After=/Wants= on the Critical services: one that hangs while starting must be probed too.
+# A failed monitor (systemd watchdog expired, crash) reboots the device in an orderly way.
+FailureAction=reboot
+
+[Service]
+Type=notify
+NotifyAccess=main
+ExecStart=/usr/bin/python3 -E -s /usr/libexec/ci4rail/health-monitor/health_monitor.py
+ExecStopPost=/usr/bin/python3 -E -s /usr/libexec/ci4rail/health-monitor/health_monitor.py --stopped
+# A hung monitor stops sending WATCHDOG=1: systemd aborts it (a stopped one is killed after
+# TimeoutAbortSec), the unit fails and FailureAction= reboots the device.
+WatchdogSec=60s
+TimeoutAbortSec=10s
+Restart=no
+# Health state: /run/ci4rail/health (removed when the monitor stops, so the system no longer counts as healthy).
+RuntimeDirectory=ci4rail/health
+RuntimeDirectoryMode=0755
+
+[Install]
+WantedBy=multi-user.target

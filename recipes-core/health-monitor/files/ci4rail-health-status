@@ -1,0 +1,28 @@
+#!/bin/sh
+# ci4rail-health-status: are all Critical services healthy?
+#
+# Exit 0 iff the Health monitor's latest completed probe round found every Critical service healthy, non-zero
+# otherwise. Prints a one-line reason. Used by commit gating of updates.
+#
+# --state-dir DIR is for host-side tests only.
+set -u
+
+STATE_DIR=/run/ci4rail/health
+if [ "${1:-}" = "--state-dir" ] && [ -n "${2:-}" ]; then
+    STATE_DIR=$2
+fi
+
+line=
+if [ -r "${STATE_DIR}/status" ]; then
+    IFS= read -r line < "${STATE_DIR}/status" || true
+fi
+
+if [ -e "${STATE_DIR}/healthy" ]; then
+    echo "${line:-healthy}"
+    exit 0
+fi
+case "${line}" in
+    unhealthy:*) echo "${line}" ;;
+    *) echo "unhealthy: the Health monitor has no completed probe round (not running or still starting)" ;;
+esac
+exit 1
