@@ -6,9 +6,12 @@ classify       at boot: hardware inputs x breadcrumbs -> one of power-on | reboo
                the breadcrumbs, so each one counts for one boot only.
 mark-shutdown  during an orderly shutdown: writes the orderly-shutdown marker (reboot or poweroff), and the
                critical-service marker if a service's StartLimitAction=reboot caused the reboot.
+mark-critical-service UNIT
+               run by the Health monitor before it reboots: writes the critical-service marker naming UNIT
+               (with --keep-existing only if there is none yet) and flushes it to storage.
 
-Breadcrumbs in /data/ci4rail/reset-reason/: `orderly-shutdown` (this script), `critical-service` (the Health
-monitor writes the unit name before its reboot), plus ramoops panic records in /sys/fs/pstore.
+Breadcrumbs in /data/ci4rail/reset-reason/, all written by this script: `orderly-shutdown`, `critical-service`
+(the unit name), plus ramoops panic records in /sys/fs/pstore.
 
 To be verified on hardware (CPU01 and CPU01Plus), see "Hardware inputs" below:
 - PWRON_STAT bit meanings, whether the register keeps its value across a SoC-only reset, and whether writing
@@ -279,6 +282,18 @@ def mark_shutdown(args):
     return 0
 
 
+def mark_critical_service(args):
+    state = Path(args.state_dir)
+    if not UNIT_NAME.fullmatch(args.unit):
+        print(f"not a unit name: {args.unit!r}", flush=True)
+        return 2
+    if args.keep_existing and (state / CRITICAL_SERVICE_MARKER).exists():
+        return 0
+    write_result(state / CRITICAL_SERVICE_MARKER, args.unit)
+    os.sync()
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -293,9 +308,16 @@ def main():
     mark = commands.add_parser("mark-shutdown")
     mark.add_argument("--state-dir", default="/data/ci4rail/reset-reason")
     mark.add_argument("--target", choices=["reboot", "poweroff", "auto"], default="auto")
+    critical = commands.add_parser("mark-critical-service")
+    critical.add_argument("--state-dir", default="/data/ci4rail/reset-reason")
+    critical.add_argument("--keep-existing", action="store_true",
+                          help="leave a critical-service marker that is already there")
+    critical.add_argument("unit")
     args = parser.parse_args()
     if args.command == "classify":
         return classify(args)
+    if args.command == "mark-critical-service":
+        return mark_critical_service(args)
     return mark_shutdown(args)
 
 
