@@ -22,6 +22,7 @@ COPY_LIC_MANIFEST ?= "1"
 COPY_LIC_DIRS ?= "1"
 
 require classes/ci4rail_add_rootfs_version.inc
+require classes/ci4rail_systemd_conf_guard.inc
 
 IMAGE_LINGUAS = "en-us"
 
