@@ -1,0 +1,277 @@
+#!/usr/bin/env python3
+"""Find the Reset reason of this boot and publish it (yocto-images GLOSSARY.md, spec #157, ticket #161).
+
+classify       at boot: hardware inputs x breadcrumbs -> one of power-on | reboot | critical-service <unit> |
+               kernel-panic | watchdog; writes /run/ci4rail/reset-reason, logs one journal line and clears
+               the breadcrumbs, so each one counts for one boot only.
+mark-shutdown  during an orderly shutdown: writes the orderly-shutdown marker (reboot or poweroff).
+
+Breadcrumbs in /data/ci4rail/reset-reason/: `orderly-shutdown` (this script), `critical-service` (the Health
+monitor writes the unit name before its reboot), plus ramoops panic records in /sys/fs/pstore.
+
+To be verified on hardware (CPU01 and CPU01Plus), see "Hardware inputs" below:
+- PWRON_STAT bit meanings, whether the register keeps its value across a SoC-only reset, and whether writing
+  the bits back clears them (otherwise a watchdog bit stays visible until the next power cycle).
+- That a WDOG1 timeout really goes through WDOG_B/PMIC (WDOGB bit) and that reboot/panic (PSCI) do not.
+- That ramoops content survives the PSCI reset (SPL/DDR init must not wipe the reserved region).
+"""
+import argparse
+import os
+import re
+import subprocess
+from pathlib import Path
+
+
+def write_result(path, line):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(line + "\n")
+    os.replace(tmp, path)
+
+
+# --- Hardware inputs ------------------------------------------------------------------------------------
+# Everything that depends on how the board resets is in this section. UNVERIFIED on hardware (see top).
+#
+# A WDOG1 timeout asserts WDOG_B (fsl,ext-reset-output), and the PCA9450 PMIC answers with a cold reset
+# (WDOG_B_CFG = COLD_LDO12): RAM and the SoC reset registers look like a power-on afterwards, and U-Boot
+# clears SRC_SRSR anyway. The PMIC itself records why it (re)started the rails in PWRON_STAT.
+# Requested reboots and panics go through PSCI (TF-A) and reset only the SoC: the PMIC sees nothing.
+PCA9450_COMPATIBLE = b"nxp,pca9450"
+PCA9450_REG_PWRON_STAT = 0x05
+PWRON_STAT_PWRON = 0x80      # power-on via PMIC_ON_REQ (power applied)
+PWRON_STAT_WDOGB = 0x40      # cold reset requested by WDOG_B (hardware watchdog)
+PWRON_STAT_SW_RST = 0x20     # cold reset by the PMIC's software reset register
+PWRON_STAT_PMIC_RST = 0x10   # cold reset by PMIC_RST_B
+PWRON_STAT_EVENTS = 0xF0
+# Write the read bits back so the next boot sees only new events (harmless if the register is
+# read-only or clear-on-read).
+PWRON_STAT_CLEAR_AFTER_READ = True
+# /sys/class/watchdog/*/bootstatus: imx2_wdt sets this if WDOG1's WRSR says "timeout" (only survives a
+# watchdog reset that did not go through the PMIC).
+WDIOF_CARDRESET = 0x20
+
+I2C_RDWR = 0x0707
+I2C_M_RD = 0x0001
+
+
+def find_pmic(i2c_devices):
+    """(bus, address) of the PCA9450 from sysfs, e.g. 0-0025."""
+    for dev in sorted(Path(i2c_devices).glob("*-*")):
+        try:
+            compatible = (dev / "of_node/compatible").read_bytes()
+            bus, addr = dev.name.split("-")
+            if any(c.startswith(PCA9450_COMPATIBLE) for c in compatible.split(b"\0")):
+                return int(bus), int(addr, 16)
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def read_pwron_stat(i2c_devices):
+    """PWRON_STAT of the PMIC (cleared afterwards), or None if it cannot be read."""
+    pmic = find_pmic(i2c_devices)
+    if pmic is None:
+        return None
+    import ctypes
+    import fcntl
+
+    class I2cMsg(ctypes.Structure):
+        _fields_ = [("addr", ctypes.c_uint16), ("flags", ctypes.c_uint16),
+                    ("len", ctypes.c_uint16), ("buf", ctypes.POINTER(ctypes.c_uint8))]
+
+    class I2cRdwrData(ctypes.Structure):
+        _fields_ = [("msgs", ctypes.POINTER(I2cMsg)), ("nmsgs", ctypes.c_uint32)]
+
+    def transfer(fd, *msgs):
+        array = (I2cMsg * len(msgs))(*msgs)
+        data = I2cRdwrData(array, len(msgs))
+        fcntl.ioctl(fd, I2C_RDWR, ctypes.addressof(data))
+
+    bus, addr = pmic
+    # I2C_RDWR works while the pca9450 regulator driver owns the address (I2C_SLAVE would not).
+    try:
+        fd = os.open(f"/dev/i2c-{bus}", os.O_RDWR)
+    except OSError:
+        return None
+    try:
+        reg = (ctypes.c_uint8 * 1)(PCA9450_REG_PWRON_STAT)
+        value = (ctypes.c_uint8 * 1)()
+        transfer(fd, I2cMsg(addr, 0, 1, reg), I2cMsg(addr, I2C_M_RD, 1, value))
+        stat = value[0]
+        if PWRON_STAT_CLEAR_AFTER_READ and stat & PWRON_STAT_EVENTS:
+            clear_bits = (ctypes.c_uint8 * 2)(PCA9450_REG_PWRON_STAT, stat & PWRON_STAT_EVENTS)
+            try:
+                transfer(fd, I2cMsg(addr, 0, 2, clear_bits))
+            except OSError:
+                pass
+        return stat
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def pmic_pwron_stat(value, i2c_devices):
+    if value == "read":
+        return read_pwron_stat(i2c_devices)
+    return None if value == "none" else int(value, 0)
+
+
+def read_bootstatus(path):
+    try:
+        return int(Path(path).read_text().strip(), 0)
+    except (OSError, ValueError):
+        return None
+
+
+def hardware_verdict(pwron_stat, bootstatus):
+    """watchdog | power-on (cold reset) | soc-reset (SoC-only reset, PMIC saw nothing) | None (unknown)."""
+    if (pwron_stat is not None and pwron_stat & PWRON_STAT_WDOGB) or \
+            (bootstatus is not None and bootstatus & WDIOF_CARDRESET):
+        return "watchdog"
+    if pwron_stat is None:
+        return None
+    if pwron_stat & PWRON_STAT_EVENTS:
+        return "power-on"
+    return "soc-reset"
+
+
+# --- Breadcrumbs -------------------------------------------------------------------------------------------
+
+SHUTDOWN_MARKER = "orderly-shutdown"
+CRITICAL_SERVICE_MARKER = "critical-service"
+UNIT_NAME = re.compile(r"[A-Za-z0-9:_.@\\-]{1,255}")
+
+
+def read_line(path):
+    try:
+        return Path(path).read_text().splitlines()[0].strip()
+    except (OSError, IndexError, UnicodeDecodeError):
+        return None
+
+
+def critical_service(line):
+    if line is None:
+        return None
+    return "critical-service " + line if UNIT_NAME.fullmatch(line) else "critical-service"
+
+
+def dmesg_records(pstore_dir):
+    try:
+        return sorted(p for p in Path(pstore_dir).iterdir() if p.name.startswith("dmesg-"))
+    except OSError:
+        return []
+
+
+def recorded_panic(records):
+    """ramoops starts each dmesg record with the dump reason, e.g. "Panic#1 Part1" or "Oops#1 Part1"."""
+    for record in records:
+        try:
+            with record.open("rb") as f:
+                if f.readline().startswith(b"Panic"):
+                    return True
+        except OSError:
+            continue
+    return False
+
+
+def decide(hardware, shutdown, failed_service, panic):
+    """The Reset reason, most specific evidence first.
+
+    1. A panic record in pstore: the kernel panicked, whatever happened afterwards.
+    2. The Health monitor's critical-service marker: it asked for the reboot (even if the reboot then hung
+       and the watchdog forced it through).
+    3. The orderly-shutdown marker: someone asked for a reboot (or a power-off; the next boot is a power-on).
+       It beats the hardware because a stale PMIC watchdog bit must not turn requested reboots into
+       "watchdog" (see PWRON_STAT_CLEAR_AFTER_READ).
+    4. The hardware: watchdog or a cold start. A SoC-only reset without any breadcrumb is a reboot that
+       skipped the orderly shutdown (reboot -f, sysrq). Unknown hardware state counts as power-on, the
+       most common unexplained start.
+    """
+    if panic:
+        return "kernel-panic"
+    if failed_service is not None:
+        return failed_service
+    if shutdown == "reboot":
+        return "reboot"
+    if shutdown == "poweroff":
+        return "power-on"
+    if hardware == "watchdog":
+        return "watchdog"
+    if hardware == "soc-reset":
+        return "reboot"
+    return "power-on"
+
+
+def classify(args):
+    state = Path(args.state_dir)
+    pwron_stat = pmic_pwron_stat(args.pmic_pwron_stat, args.i2c_devices)
+    bootstatus = read_bootstatus(args.watchdog_bootstatus)
+    shutdown = read_line(state / SHUTDOWN_MARKER)
+    failed_service = read_line(state / CRITICAL_SERVICE_MARKER)
+    records = dmesg_records(args.pstore_dir)
+    panic = recorded_panic(records)
+    result = decide(hardware_verdict(pwron_stat, bootstatus), shutdown, critical_service(failed_service), panic)
+    write_result(Path(args.result), result)
+    evidence = {
+        "pmic_pwron_stat": "unreadable" if pwron_stat is None else f"0x{pwron_stat:02x}",
+        "watchdog_bootstatus": "unreadable" if bootstatus is None else bootstatus,
+        "orderly_shutdown": shutdown or "none",
+        "critical_service": "none" if failed_service is None else
+                            failed_service if UNIT_NAME.fullmatch(failed_service) else "invalid",
+        "pstore": "panic" if panic else f"{len(records)} records",
+    }
+    print(f"Reset reason: {result} (" + " ".join(f"{k}={v}" for k, v in evidence.items()) + ")", flush=True)
+    for breadcrumb in [state / SHUTDOWN_MARKER, state / CRITICAL_SERVICE_MARKER, *records]:
+        clear(breadcrumb)
+    return 0
+
+
+def clear(path):
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
+
+
+def shutdown_target():
+    """poweroff if systemd is going down for poweroff/halt; reboot otherwise (reboot, kexec, unknown)."""
+    try:
+        jobs = subprocess.run(["systemctl", "list-jobs", "--no-legend", "--no-pager"],
+                              text=True, capture_output=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return "reboot"
+    units = {line.split()[1] for line in jobs.splitlines() if len(line.split()) > 1}
+    return "poweroff" if units & {"poweroff.target", "halt.target"} else "reboot"
+
+
+def mark_shutdown(args):
+    state = Path(args.state_dir)
+    state.mkdir(parents=True, exist_ok=True)
+    write_result(state / SHUTDOWN_MARKER, args.target if args.target != "auto" else shutdown_target())
+    os.sync()
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    cls = commands.add_parser("classify")
+    cls.add_argument("--state-dir", default="/data/ci4rail/reset-reason")
+    cls.add_argument("--pstore-dir", default="/sys/fs/pstore")
+    cls.add_argument("--watchdog-bootstatus", default="/sys/class/watchdog/watchdog0/bootstatus")
+    cls.add_argument("--pmic-pwron-stat", default="read",
+                     help='"read" (from the PMIC over I2C), "none" (unreadable) or a raw value, e.g. 0x40')
+    cls.add_argument("--i2c-devices", default="/sys/bus/i2c/devices")
+    cls.add_argument("--result", default="/run/ci4rail/reset-reason")
+    mark = commands.add_parser("mark-shutdown")
+    mark.add_argument("--state-dir", default="/data/ci4rail/reset-reason")
+    mark.add_argument("--target", choices=["reboot", "poweroff", "auto"], default="auto")
+    args = parser.parse_args()
+    if args.command == "classify":
+        return classify(args)
+    return mark_shutdown(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -121,6 +121,7 @@ IMAGE_INSTALL += "\
                   mender-docker-compose \
                   mender-bootfit-rootfs \
                   mender-connection-settings \
+                  ci4rail-reset-reason \
                   ee-inv \
                   python3-modules \
                   python3-venv \
