@@ -4,7 +4,8 @@
 classify       at boot: hardware inputs x breadcrumbs -> one of power-on | reboot | critical-service <unit> |
                kernel-panic | watchdog; writes /run/ci4rail/reset-reason, logs one journal line and clears
                the breadcrumbs, so each one counts for one boot only.
-mark-shutdown  during an orderly shutdown: writes the orderly-shutdown marker (reboot or poweroff).
+mark-shutdown  during an orderly shutdown: writes the orderly-shutdown marker (reboot or poweroff), and the
+               critical-service marker if a service's StartLimitAction=reboot caused the reboot.
 
 Breadcrumbs in /data/ci4rail/reset-reason/: `orderly-shutdown` (this script), `critical-service` (the Health
 monitor writes the unit name before its reboot), plus ramoops panic records in /sys/fs/pstore.
@@ -234,13 +235,33 @@ def clear(path):
         pass
 
 
+def systemctl(*args):
+    try:
+        return subprocess.run(["systemctl", *args], text=True, capture_output=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def start_limit_reboot():
+    """The service whose start limit (StartLimitAction=reboot) caused this shutdown, or None.
+
+    A Critical service crash loop reboots without any breadcrumb of its own (#160's drop-in).
+    """
+    failed = [line.split()[0] for line in
+              systemctl("list-units", "--failed", "--type=service", "--no-legend", "--plain").splitlines()
+              if line.split()]
+    if not failed:
+        return None
+    for block in systemctl("show", "-p", "Id", "-p", "Result", "-p", "StartLimitAction", *failed).split("\n\n"):
+        props = dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
+        if props.get("Result") == "start-limit-hit" and props.get("StartLimitAction", "").startswith("reboot"):
+            return props.get("Id")
+    return None
+
+
 def shutdown_target():
     """poweroff if systemd is going down for poweroff/halt; reboot otherwise (reboot, kexec, unknown)."""
-    try:
-        jobs = subprocess.run(["systemctl", "list-jobs", "--no-legend", "--no-pager"],
-                              text=True, capture_output=True, timeout=10).stdout
-    except (OSError, subprocess.SubprocessError):
-        return "reboot"
+    jobs = systemctl("list-jobs", "--no-legend", "--no-pager")
     units = {line.split()[1] for line in jobs.splitlines() if len(line.split()) > 1}
     return "poweroff" if units & {"poweroff.target", "halt.target"} else "reboot"
 
@@ -248,7 +269,12 @@ def shutdown_target():
 def mark_shutdown(args):
     state = Path(args.state_dir)
     state.mkdir(parents=True, exist_ok=True)
-    write_result(state / SHUTDOWN_MARKER, args.target if args.target != "auto" else shutdown_target())
+    target = args.target if args.target != "auto" else shutdown_target()
+    if target == "reboot" and not (state / CRITICAL_SERVICE_MARKER).exists():
+        service = start_limit_reboot()
+        if service and UNIT_NAME.fullmatch(service):
+            write_result(state / CRITICAL_SERVICE_MARKER, service)
+    write_result(state / SHUTDOWN_MARKER, target)
     os.sync()
     return 0
 
