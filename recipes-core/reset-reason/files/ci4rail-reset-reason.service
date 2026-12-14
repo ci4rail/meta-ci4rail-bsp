@@ -1,0 +1,23 @@
+[Unit]
+Description=Reset reason of this boot
+Documentation=https://github.com/ci4rail/yocto-images/issues/161
+# Early, so a boot that hangs later still had its breadcrumbs consumed. /data is mounted by the
+# os-customization preinit before systemd starts; pstore is mounted by PID 1.
+DefaultDependencies=no
+RequiresMountsFor=/data/ci4rail
+After=local-fs.target systemd-journald.socket
+Before=sysinit.target shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/libexec/ci4rail/ci4rail-reset-reason classify
+# Stopped during an orderly shutdown, before /data is unmounted: leave the orderly-shutdown marker.
+ExecStop=/usr/libexec/ci4rail/ci4rail-reset-reason mark-shutdown
+TimeoutStopSec=20
+StandardOutput=journal
+SyslogIdentifier=ci4rail-reset-reason
+
+[Install]
+WantedBy=sysinit.target

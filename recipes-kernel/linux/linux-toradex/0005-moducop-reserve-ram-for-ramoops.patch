@@ -1,0 +1,61 @@
+From 9c6047ba538a07bf6e2907af1c6bd1ee12996967 Mon Sep 17 00:00:00 2001
+From: Klaus Popp <klaus.popp@ci4rail.com>
+Date: Mon, 14 Dec 2026 12:26:38 +0100
+Subject: [PATCH] moducop: reserve RAM for ramoops
+
+Keeps the kernel log of a panic across the PSCI reset, so the next boot can report the Reset reason
+kernel-panic (ci4rail/yocto-images#161).
+---
+ .../imx8mm-verdin-wifi-moducop-cpu01.dts          | 15 +++++++++++++++
+ .../imx8mp-verdin-wifi-moducop-cpu01.dts          | 15 +++++++++++++++
+ 2 files changed, 30 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/freescale/imx8mm-verdin-wifi-moducop-cpu01.dts b/arch/arm64/boot/dts/freescale/imx8mm-verdin-wifi-moducop-cpu01.dts
+index 9225ee4..560b8f2 100644
+--- a/arch/arm64/boot/dts/freescale/imx8mm-verdin-wifi-moducop-cpu01.dts
++++ b/arch/arm64/boot/dts/freescale/imx8mm-verdin-wifi-moducop-cpu01.dts
+@@ -32,3 +32,18 @@
+         status = "okay";
+     };
+ };
++
++&resmem {
++	/*
++	 * Reset reason (#161): ramoops keeps the kernel log of a panic across the PSCI (SoC-only) reset.
++	 * Below 0x80000000 for 1 GiB modules, clear of the U-Boot load addresses (up to 0x6fffffff),
++	 * U-Boot's relocation at the top of RAM and the i.MX8MP DSP regions.
++	 */
++	ramoops@78000000 {
++		compatible = "ramoops";
++		reg = <0 0x78000000 0 0x100000>;
++		record-size = <0x20000>;
++		console-size = <0x40000>;
++		ecc-size = <16>;
++	};
++};
+diff --git a/arch/arm64/boot/dts/freescale/imx8mp-verdin-wifi-moducop-cpu01.dts b/arch/arm64/boot/dts/freescale/imx8mp-verdin-wifi-moducop-cpu01.dts
+index eb61ca3..096f9d5 100644
+--- a/arch/arm64/boot/dts/freescale/imx8mp-verdin-wifi-moducop-cpu01.dts
++++ b/arch/arm64/boot/dts/freescale/imx8mp-verdin-wifi-moducop-cpu01.dts
+@@ -32,3 +32,18 @@
+         status = "okay";
+     };
+ };
++
++&resmem {
++	/*
++	 * Reset reason (#161): ramoops keeps the kernel log of a panic across the PSCI (SoC-only) reset.
++	 * Below 0x80000000 for 1 GiB modules, clear of the U-Boot load addresses (up to 0x6fffffff),
++	 * U-Boot's relocation at the top of RAM and the i.MX8MP DSP regions.
++	 */
++	ramoops@78000000 {
++		compatible = "ramoops";
++		reg = <0 0x78000000 0 0x100000>;
++		record-size = <0x20000>;
++		console-size = <0x40000>;
++		ecc-size = <16>;
++	};
++};
+-- 
+2.34.1
+

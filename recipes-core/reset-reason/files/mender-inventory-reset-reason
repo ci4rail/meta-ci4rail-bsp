@@ -1,0 +1,7 @@
+#!/bin/sh
+# Mender inventory: Reset reason of the current boot (see ci4rail-reset-reason).
+# No attribute until the classifier has run.
+result="${RESET_REASON_RESULT:-/run/ci4rail/reset-reason}"
+[ -r "$result" ] || exit 0
+IFS= read -r reason < "$result" || [ -n "$reason" ] || exit 0
+printf 'reset_reason=%s\n' "$reason"
