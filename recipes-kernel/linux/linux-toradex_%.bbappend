@@ -20,12 +20,5 @@ SRC_URI:append = " file://0001-moducop-specific-dts.patch \
 
 # The watchdog chain is a safety property (ADR 0002): fail the build if Kconfig
 # dropped or changed any value of watchdog.cfg (e.g. an unmet dependency).
-do_configure[postfuncs] += "moducop_check_watchdog_config"
-python moducop_check_watchdog_config() {
-    from pathlib import Path
-    fragment = Path(d.getVar('WORKDIR')) / 'watchdog.cfg'
-    config = (Path(d.getVar('B')) / '.config').read_text().splitlines()
-    for line in fragment.read_text().splitlines():
-        if line.startswith(('CONFIG_', '# CONFIG_')) and line not in config:
-            bb.fatal('Kernel watchdog configuration lost: ' + line)
-}
+inherit ci4rail_kconfig_check
+KCONFIG_CHECK_FRAGMENTS = "watchdog.cfg"

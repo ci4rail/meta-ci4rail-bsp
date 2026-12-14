@@ -1,9 +1,16 @@
 #!/bin/sh
 # Runs as PID 1 between os-customization-preinit (which lays the customization
-# over /etc) and systemd. Hides /etc/systemd/system.conf.d behind an empty
-# read-only mount, so systemd's manager drop-ins come only from the Core OS
-# (/usr/lib/systemd/system.conf.d, dm-verity protected). The Core OS drop-in
-# sets the watchdog timeouts there and is applied after /etc/systemd/system.conf.
+# over /etc) and systemd. Hides behind empty read-only mounts what an
+# os-customization could otherwise use to weaken the Core OS watchdog policy
+# (ADR 0002):
+# - /etc/systemd/system.conf.d: systemd's manager drop-ins then come only from
+#   the Core OS (/usr/lib/systemd/system.conf.d, dm-verity protected), which
+#   sets the watchdog timeouts and is applied after /etc/systemd/system.conf.
+# - /etc/systemd/system.control: comes before /run/systemd/generator.early in
+#   the unit search path, where ci4rail-watchdog-generator protects the units
+#   of the watchdog chain. (`systemctl set-property --runtime` still works.)
+# - /etc/systemd/system-generators: a file named like a Core OS generator there
+#   masks it.
 # Never blocks boot: whatever happens, it hands over to systemd.
 
 set -u
@@ -18,8 +25,6 @@ log() {
     echo "systemd-conf-guard: $*" >> "$GUARD_LOG" 2>/dev/null || true
 }
 
-DROPINS="$ROOT/etc/systemd/system.conf.d"
-
 # A symlink would let the customization choose where the mount lands, e.g. on
 # a path that systemd mounts over later. Replace non-directories with real ones.
 real_dir() {
@@ -29,11 +34,17 @@ real_dir() {
     [ -d "$1" ] || mkdir "$1"
 }
 
-if real_dir "$ROOT/etc/systemd" && real_dir "$DROPINS" &&
-    mount -t tmpfs -o ro,nosuid,nodev,noexec,mode=0755,size=4k tmpfs "$DROPINS"; then
-    log "/etc/systemd/system.conf.d hidden; manager drop-ins come from the Core OS only"
-else
-    log "WARNING: /etc/systemd/system.conf.d not hidden; os-customization may override the watchdog"
-fi
+real_dir "$ROOT/etc/systemd" || log "WARNING: /etc/systemd is not a directory"
+for name in system.conf.d system.control system-generators; do
+    if real_dir "$ROOT/etc/systemd/$name" &&
+        mount -t tmpfs -o ro,nosuid,nodev,noexec,mode=0755,size=4k tmpfs "$ROOT/etc/systemd/$name"; then
+        log "/etc/systemd/$name hidden: the Core OS watchdog policy applies"
+    else
+        log "WARNING: /etc/systemd/$name not hidden; os-customization may override the watchdog"
+    fi
+done
+
+# These would replace systemd's unit and generator search paths.
+unset SYSTEMD_UNIT_PATH SYSTEMD_GENERATOR_PATH SYSTEMD_ENVIRONMENT_GENERATOR_PATH
 
 exec "$NEXT_INIT" "$@"

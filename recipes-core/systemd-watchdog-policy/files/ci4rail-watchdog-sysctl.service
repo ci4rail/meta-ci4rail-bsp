@@ -1,0 +1,18 @@
+[Unit]
+Description=Ci4Rail kernel watchdog and panic settings
+Documentation=https://github.com/ci4rail/yocto-images/blob/scarthgap/docs/adr/0002-watchdog-and-health-concept.md
+# Applies the Core OS kernel watchdog policy after systemd-sysctl has applied /etc/sysctl.d, so an
+# os-customization cannot weaken it. Protected like the other units of the watchdog chain by
+# ci4rail-watchdog-generator (no mask, override or drop-in from /etc applies).
+DefaultDependencies=no
+After=systemd-sysctl.service systemd-modules-load.service
+Before=sysinit.target shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/systemd/systemd-sysctl /usr/share/ci4rail/watchdog/ci4rail-watchdog-sysctl.conf
+
+[Install]
+WantedBy=sysinit.target

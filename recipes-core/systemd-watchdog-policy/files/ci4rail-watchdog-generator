@@ -1,0 +1,181 @@
+#!/usr/bin/python3 -I
+"""systemd generator: the os-customization cannot weaken the watchdog chain through unit files (ADR 0002).
+
+systemd runs this before it loads any unit, with the generator directories as arguments
+(systemd.generator(7)). Everything goes into the "early" one, /run/systemd/generator.early, which comes before
+/etc/systemd/system in the unit search path. The two directories above it are hidden or runtime-only:
+/etc/systemd/system.control is hidden by systemd-conf-guard, /run/systemd/{system.control,transient} only root
+code can write. This generator can't be masked from /etc either: systemd-conf-guard hides
+/etc/systemd/system-generators.
+
+1. Units of the watchdog chain (Health monitor, Reset reason, kernel watchdog sysctls): the Core OS unit file
+   is copied here, which beats a unit file or a mask in /etc, and linked into the target its [Install] section
+   names, which beats a removed wants link. Drop-ins from /etc for the unit or an alias of it are shadowed by
+   an empty file of the same name (same name: the generator directory wins).
+2. Critical services: the Core OS drop-in 50-ci4rail-critical-service.conf (restart and start limit) is placed
+   here for each of them.
+3. Every /etc drop-in that applies to one of these units, including the shared ones (`<prefix>-.service.d/`,
+   `service.d/`), is shadowed by a copy without the protected settings: the keys the Core OS drop-in sets, plus
+   the ones the Health monitor relies on. The other settings of the customization still apply.
+
+CI4RAIL_GENERATOR_ROOT is for host-side tests only (systemd runs generators with a clean environment).
+"""
+import os
+from pathlib import Path
+import sys
+
+ROOT = Path(os.environ.get("CI4RAIL_GENERATOR_ROOT", "/"))
+CORE_OS_UNITS = ROOT / "usr/lib/systemd/system"
+HEALTH_MONITOR = ROOT / "usr/libexec/ci4rail/health-monitor"
+CRITICAL_DROPIN = ROOT / "usr/share/ci4rail/watchdog/50-ci4rail-critical-service.conf"
+# Where an os-customization can put unit files and drop-ins (the /etc overlay).
+CUSTOMIZABLE = [ROOT / "etc/systemd/system", ROOT / "etc/systemd/system.attached"]
+
+WATCHDOG_CHAIN_UNITS = ["ci4rail-health-monitor.service", "ci4rail-reset-reason.service",
+                        "ci4rail-watchdog-sysctl.service"]
+# Besides the keys of the Core OS drop-in: what makes a hung or failed watchdog-chain unit reboot the device.
+# StartLimitInterval is the legacy name of StartLimitIntervalSec.
+ALSO_PROTECTED_KEYS = {"StartLimitInterval", "WatchdogSec", "FailureAction", "TimeoutAbortSec"}
+
+
+def log(message):
+    print(f"ci4rail-watchdog-generator: {message}", file=sys.stderr)
+
+
+def critical_services():
+    sys.path.insert(0, str(HEALTH_MONITOR))
+    from health_probes import CRITICAL_SERVICES  # the single list of Critical services
+    return list(CRITICAL_SERVICES)
+
+
+def assignments(text):
+    """(key, line index) of each assignment; a line ending in a backslash continues on the next one."""
+    lines = text.splitlines()
+    index = 0
+    while index < len(lines):
+        start = index
+        while lines[index].rstrip().endswith("\\") and index + 1 < len(lines):
+            index += 1
+        line = lines[start].strip()
+        if line and not line.startswith(("#", ";", "[")) and "=" in line:
+            yield line.split("=", 1)[0].strip(), range(start, index + 1)
+        index += 1
+
+
+def without(text, keys):
+    lines = text.splitlines()
+    for key, span in assignments(text):
+        if key in keys:
+            for index in span:
+                lines[index] = None
+            lines[span.start] = f"# {key}= removed: Core OS watchdog policy (ADR 0002)"
+    return "".join(line + "\n" for line in lines if line is not None)
+
+
+def protected_keys():
+    return {key for key, _ in assignments(CRITICAL_DROPIN.read_text())} | ALSO_PROTECTED_KEYS
+
+
+def wanted_by(unit_file):
+    section = None
+    for line in unit_file.read_text().splitlines():
+        line = line.strip()
+        if line.startswith("["):
+            section = line
+        elif section == "[Install]" and line.startswith("WantedBy="):
+            yield from line.split("=", 1)[1].split()
+
+
+def aliases(unit):
+    """Names that a symlink in /etc makes an alias of the unit (their drop-in directories apply to it)."""
+    links = {}
+    for directory in CUSTOMIZABLE:
+        if directory.is_dir():
+            for entry in directory.iterdir():
+                if entry.is_symlink() and entry.name not in links:
+                    links[entry.name] = os.path.basename(os.readlink(entry))
+    found = {unit}
+    while True:
+        more = {name for name, target in links.items() if target in found} - found
+        if not more:
+            return found - {unit}
+        found |= more
+
+
+def dropin_dirs(unit):
+    """Drop-in directories systemd applies to the unit: (directory name, specific to this unit?)."""
+    stem, suffix = unit.rsplit(".", 1)
+    dirs = [(f"{name}.d", True) for name in [unit, *sorted(aliases(unit))]]
+    dirs += [(f"{stem[:i + 1]}.{suffix}.d", False) for i in range(len(stem) - 1, 0, -1) if stem[i] == "-"]
+    return dirs + [(f"{suffix}.d", False)]
+
+
+def customization_dropins(directory):
+    for base in CUSTOMIZABLE:
+        try:
+            names = sorted(os.listdir(base / directory))
+        except OSError:
+            continue
+        for name in names:
+            path = base / directory / name
+            if not name.endswith(".conf") or os.path.realpath(path) == "/dev/null":
+                continue
+            try:
+                yield name, path.read_text()
+            except (OSError, UnicodeDecodeError) as error:
+                log(f"can't read {path} ({error}); shadowing it with an empty drop-in")
+                yield name, ""
+
+
+def write(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+
+
+def shadow_dropins(early, unit, keys):
+    for directory, specific in dropin_dirs(unit):
+        for name, text in customization_dropins(directory):
+            target = early / directory / name
+            if specific and unit in WATCHDOG_CHAIN_UNITS:
+                text = "# Not applied: units of the watchdog chain belong to the Core OS (ADR 0002).\n"
+            elif target.exists():
+                continue  # already filtered for another unit, or a Core OS drop-in of the same name
+            else:
+                filtered = without(text, keys)
+                if filtered != text:
+                    log(f"{directory}/{name} from /etc: protected settings removed")
+                text = filtered
+            write(target, text)
+
+
+def protect_watchdog_chain_unit(early, unit):
+    source = CORE_OS_UNITS / unit
+    if not source.is_file():
+        log(f"{unit} is not installed")
+        return
+    write(early / unit, source.read_text())
+    for target in wanted_by(source):
+        link = early / f"{target}.wants" / unit
+        link.parent.mkdir(parents=True, exist_ok=True)
+        if not link.is_symlink():
+            link.symlink_to(f"../{unit}")
+
+
+def main(argv):
+    if len(argv) not in (1, 3):
+        log("usage: ci4rail-watchdog-generator NORMAL_DIR [EARLY_DIR LATE_DIR]")
+        return 1
+    early = Path(argv[1] if len(argv) == 3 else argv[0])
+    keys = protected_keys()
+    services = critical_services()
+    for unit in WATCHDOG_CHAIN_UNITS:
+        protect_watchdog_chain_unit(early, unit)
+    for service in services:
+        write(early / f"{service}.d" / CRITICAL_DROPIN.name, CRITICAL_DROPIN.read_text())
+    for unit in WATCHDOG_CHAIN_UNITS + services:
+        shadow_dropins(early, unit, keys)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

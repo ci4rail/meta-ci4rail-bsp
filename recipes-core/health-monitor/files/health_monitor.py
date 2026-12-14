@@ -7,8 +7,8 @@ systemd reboots the device. All timings are fixed here, in the Core OS (ADR 0002
 Health state (read by commit gating through ci4rail-health-status):
   /run/ci4rail/health/healthy  exists iff the latest completed probe round found every Critical service healthy
   /run/ci4rail/health/status   one line: "healthy: ..." or "unhealthy: <service>: <why>"
-Breadcrumb (read by the reset-reason classifier):
-  /data/ci4rail/reset-reason/critical-service  the unit name of the service that caused the reboot
+Before it reboots, the monitor names the Critical service for the Reset reason with
+`ci4rail-reset-reason mark-critical-service <unit>` (the reset-reason script owns the breadcrumbs).
 """
 import argparse
 import os
@@ -20,24 +20,15 @@ import threading
 import time
 
 from health_escalation import FAILURES_TO_REBOOT, Escalation, Verdict
-from health_probes import CRITICAL_SERVICES, PROBE_TIMEOUT_S, probe
+from health_probes import CRITICAL_SERVICES, DAEMONS, PROBE_TIMEOUT_S, probe
 
 # Fixed in the Core OS (ADR 0002): not configurable from /etc.
 PROBE_INTERVAL_S = 60
 
 STATE_DIR = Path("/run/ci4rail/health")
-BREADCRUMB_DIR = Path("/data/ci4rail/reset-reason")
+RESET_REASON = "/usr/libexec/ci4rail/ci4rail-reset-reason"
 REBOOT = ["systemctl", "reboot"]
 MONITOR_UNIT = "ci4rail-health-monitor.service"
-
-# Daemon names for the journal, so a reboot message names e.g. dockerd as well as docker.service.
-DAEMONS = {
-    "systemd-networkd.service": "systemd-networkd",
-    "containerd.service": "containerd",
-    "docker.service": "dockerd",
-    "mender-authd.service": "mender-auth daemon",
-    "mender-updated.service": "mender-update daemon",
-}
 
 
 class HealthState:
@@ -67,34 +58,37 @@ class HealthState:
         tmp.replace(self._dir / "status")
 
 
-def escalate(service, reason, breadcrumb_dir=BREADCRUMB_DIR, reboot=REBOOT):
-    """Name the service in the critical-service breadcrumb, flush it to storage, then reboot in an orderly way."""
+def escalate(service, reason, reset_reason=RESET_REASON, reboot=REBOOT):
+    """Name the service for the Reset reason (flushed to storage), then reboot in an orderly way.
+
+    False if the reboot could not be requested; the monitor then fails and FailureAction= reboots.
+    """
     log(2, f"Critical service {service} ({DAEMONS.get(service, service)}) failed {FAILURES_TO_REBOOT} probes "
            f"in a row ({reason}), rebooting")
-    write_breadcrumb(service, breadcrumb_dir)
-    return subprocess.run(reboot, stdin=subprocess.DEVNULL, timeout=PROBE_TIMEOUT_S).returncode == 0
+    name_for_reset_reason(service, reset_reason)
+    try:
+        return subprocess.run(reboot, stdin=subprocess.DEVNULL, timeout=PROBE_TIMEOUT_S).returncode == 0
+    except (OSError, subprocess.TimeoutExpired) as error:
+        log(2, f"{' '.join(reboot)}: {error}")
+        return False
 
 
-def monitor_stopped(service_result, breadcrumb_dir=BREADCRUMB_DIR):
+def monitor_stopped(service_result, reset_reason=RESET_REASON):
     """ExecStopPost of the monitor: if it failed (e.g. its systemd watchdog expired), FailureAction= reboots;
     name the monitor itself as the Critical service, unless it already named the service it escalated."""
     if service_result in ("", "success"):
         return
     log(2, f"{MONITOR_UNIT} failed ({service_result})")
-    if not (Path(breadcrumb_dir) / "critical-service").exists():
-        write_breadcrumb(MONITOR_UNIT, breadcrumb_dir)
+    name_for_reset_reason(MONITOR_UNIT, reset_reason, "--keep-existing")
 
 
-def write_breadcrumb(service, breadcrumb_dir):
-    breadcrumb_dir = Path(breadcrumb_dir)
-    breadcrumb_dir.mkdir(parents=True, exist_ok=True)
-    tmp = breadcrumb_dir / "critical-service.tmp"
-    with open(tmp, "w") as file:
-        file.write(service + "\n")
-        file.flush()
-        os.fsync(file.fileno())
-    tmp.replace(breadcrumb_dir / "critical-service")
-    os.sync()
+def name_for_reset_reason(service, reset_reason, *options):
+    """Leave the critical-service breadcrumb; a failure here must not keep the monitor from rebooting."""
+    try:
+        subprocess.run([reset_reason, "mark-critical-service", *options, service], stdin=subprocess.DEVNULL,
+                       timeout=PROBE_TIMEOUT_S, check=True)
+    except (OSError, subprocess.SubprocessError) as error:
+        log(3, f"could not name {service} for the Reset reason: {error}")
 
 
 def log(priority, message):
@@ -118,11 +112,15 @@ class Systemd:
         with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM | socket.SOCK_CLOEXEC) as sock:
             sock.sendto(message.encode(), self._address)
 
-    def sleep_until(self, deadline, done=lambda: False):
-        """Wait until the monotonic deadline (or done()) while keeping the service watchdog fed."""
+    def sleep_until(self, deadline, done=lambda: False, check_interval=0.2):
+        """Wait until the monotonic deadline (or done(), checked every check_interval seconds) while keeping
+        the service watchdog fed."""
+        next_ping = time.monotonic()
         while not done() and time.monotonic() < deadline:
-            time.sleep(max(min(self.ping_interval, deadline - time.monotonic()), 0))
-            self.notify("WATCHDOG=1")
+            if time.monotonic() >= next_ping:
+                self.notify("WATCHDOG=1")
+                next_ping = time.monotonic() + self.ping_interval
+            time.sleep(max(min(check_interval, deadline - time.monotonic()), 0))
 
 
 def uptime():
@@ -178,9 +176,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--stopped", action="store_true",
                         help="run as ExecStopPost: record a failure of the monitor itself ($SERVICE_RESULT)")
-    parser.add_argument("--breadcrumb-dir", type=Path, default=BREADCRUMB_DIR, help=argparse.SUPPRESS)
+    parser.add_argument("--reset-reason", default=RESET_REASON, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.stopped:
-        monitor_stopped(os.environ.get("SERVICE_RESULT", ""), args.breadcrumb_dir)
+        monitor_stopped(os.environ.get("SERVICE_RESULT", ""), args.reset_reason)
         sys.exit(0)
     sys.exit(main())

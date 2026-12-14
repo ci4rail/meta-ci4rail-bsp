@@ -11,7 +11,8 @@ from health_escalation import ProbeResult
 # Fixed in the Core OS (ADR 0002): not configurable from /etc.
 PROBE_TIMEOUT_S = 20
 
-# Order matters: when several services fail together, the first one is named. A hung containerd also stalls
+# The one list of Critical services in the Core OS: ci4rail-watchdog-generator (systemd-watchdog-policy) gives
+# each of them its restart and start-limit settings. Order matters: when several services fail together, the first one is named. A hung containerd also stalls
 # dockerd, so containerd comes first.
 CRITICAL_SERVICES = [
     "systemd-networkd.service",
@@ -20,6 +21,15 @@ CRITICAL_SERVICES = [
     "mender-authd.service",
     "mender-updated.service",
 ]
+
+# Daemon names for the journal, so a reboot message names e.g. dockerd as well as docker.service.
+DAEMONS = {
+    "systemd-networkd.service": "systemd-networkd",
+    "containerd.service": "containerd",
+    "docker.service": "dockerd",
+    "mender-authd.service": "mender-auth daemon",
+    "mender-updated.service": "mender-update daemon",
+}
 
 # Commands that only succeed if the daemon itself answers.
 _LIVENESS = {
