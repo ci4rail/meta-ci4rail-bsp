@@ -16,7 +16,7 @@ PROBE_TIMEOUT_S = 20
 # each of them its restart and start-limit settings. Order matters: when several services fail together, the first one is named. A hung containerd also stalls
 # dockerd, so containerd comes first.
 CRITICAL_SERVICES = [
-    "systemd-networkd.service",
+    "NetworkManager.service",
     "containerd.service",
     "docker.service",
     "mender-authd.service",
@@ -25,7 +25,7 @@ CRITICAL_SERVICES = [
 
 # Daemon names for the journal, so a reboot message names e.g. dockerd as well as docker.service.
 DAEMONS = {
-    "systemd-networkd.service": "systemd-networkd",
+    "NetworkManager.service": "NetworkManager",
     "containerd.service": "containerd",
     "docker.service": "dockerd",
     "mender-authd.service": "mender-auth daemon",
@@ -34,9 +34,10 @@ DAEMONS = {
 
 # Commands that only succeed if the daemon itself answers.
 _LIVENESS = {
-    "systemd-networkd.service": [
-        "busctl", "--timeout", str(PROBE_TIMEOUT_S), "get-property", "org.freedesktop.network1",
-        "/org/freedesktop/network1", "org.freedesktop.network1.Manager", "OperationalState"],
+    "NetworkManager.service": [
+        "busctl", "--timeout", str(PROBE_TIMEOUT_S), "--auto-start=no", "get-property",
+        "org.freedesktop.NetworkManager", "/org/freedesktop/NetworkManager", "org.freedesktop.NetworkManager",
+        "Version"],
     "containerd.service": ["ctr", "version"],
     "docker.service": ["docker", "info", "--format", "{{.ID}}"],
     # Answered by mender-authd without network access (FetchJwtToken would authenticate against the server).
