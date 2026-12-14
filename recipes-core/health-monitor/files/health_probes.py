@@ -13,14 +13,16 @@ from health_escalation import ProbeResult
 PROBE_TIMEOUT_S = 20
 
 # The one list of Critical services in the Core OS: ci4rail-watchdog-generator (systemd-watchdog-policy) gives
-# each of them its restart and start-limit settings. Order matters: when several services fail together, the first one is named. A hung containerd also stalls
-# dockerd, so containerd comes first.
+# each of them its restart and start-limit settings. Order matters: when several services fail together, the first
+# one is named. A hung containerd also stalls dockerd, so containerd comes first. The core API server drives updates
+# through Mender, so it comes after the Mender daemons.
 CRITICAL_SERVICES = [
     "NetworkManager.service",
     "containerd.service",
     "docker.service",
     "mender-authd.service",
     "mender-updated.service",
+    "moducop-core-api-server.service",
 ]
 
 # Daemon names for the journal, so a reboot message names e.g. dockerd as well as docker.service.
@@ -30,6 +32,7 @@ DAEMONS = {
     "docker.service": "dockerd",
     "mender-authd.service": "mender-auth daemon",
     "mender-updated.service": "mender-update daemon",
+    "moducop-core-api-server.service": "core API server",
 }
 
 # Commands that only succeed if the daemon itself answers.
@@ -45,6 +48,10 @@ _LIVENESS = {
     "mender-authd.service": [
         "busctl", "--timeout", str(PROBE_TIMEOUT_S), "--auto-start=no", "call", "io.mender.AuthenticationManager",
         "/io/mender/AuthenticationManager", "io.mender.Authentication1", "GetJwtToken"],
+    # Answered by the server's update manager from its state, also while it runs an update.
+    "moducop-core-api-server.service": [
+        "curl", "--fail", "--silent", "--show-error", "--max-time", str(PROBE_TIMEOUT_S), "--output", "/dev/null",
+        "http://127.0.0.1:8090/api/v1/software/core-os"],
 }
 
 _UNIT_PROPERTIES = ["ActiveState", "SubState", "MainPID", "ConditionResult"]
