@@ -23,6 +23,7 @@ import argparse
 import os
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 
@@ -89,7 +90,9 @@ def read_pwron_stat(i2c_devices):
     def transfer(fd, *msgs):
         array = (I2cMsg * len(msgs))(*msgs)
         data = I2cRdwrData(array, len(msgs))
-        fcntl.ioctl(fd, I2C_RDWR, ctypes.addressof(data))
+        # The struct itself (a writable buffer), not its address: Python's ioctl() takes an int argument as a
+        # C int, and an arm64 address does not fit.
+        fcntl.ioctl(fd, I2C_RDWR, data)
 
     bus, addr = pmic
     # I2C_RDWR works while the pca9450 regulator driver owns the address (I2C_SLAVE would not).
@@ -117,7 +120,11 @@ def read_pwron_stat(i2c_devices):
 
 def pmic_pwron_stat(value, i2c_devices):
     if value == "read":
-        return read_pwron_stat(i2c_devices)
+        try:
+            return read_pwron_stat(i2c_devices)
+        except Exception as error:  # a hardware input must never stop the classification
+            print(f"ci4rail-reset-reason: PMIC PWRON_STAT not readable: {error!r}", file=sys.stderr)
+            return None
     return None if value == "none" else int(value, 0)
 
 

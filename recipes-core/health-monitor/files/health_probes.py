@@ -3,6 +3,7 @@
 Each probe first asks systemd for the unit's state, then checks that the daemon itself answers. Every probe must
 answer while mender-updated is installing an update, so none of them waits for an idle Mender daemon.
 """
+import os
 import subprocess
 import time
 
@@ -88,10 +89,15 @@ def _stopped_main_process(main_pid):
     return None
 
 
+def _probe_env():
+    """The monitor's environment without NOTIFY_SOCKET: only the monitor itself talks to systemd (NotifyAccess=main)."""
+    return {k: v for k, v in os.environ.items() if k != "NOTIFY_SOCKET"}
+
+
 def _run(command, deadline, timeout):
     """stdout of the command, or a failed ProbeResult. The command is killed at the probe's deadline."""
     try:
-        done = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+        done = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True, env=_probe_env(),
                               timeout=max(deadline - time.monotonic(), 0.01))
     except subprocess.TimeoutExpired:
         return ProbeResult.timeout(timeout)
