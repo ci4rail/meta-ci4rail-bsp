@@ -123,6 +123,7 @@ IMAGE_INSTALL += "\
                   mender-bootfit-rootfs \
                   mender-connection-settings \
                   ci4rail-reset-reason \
+                  ci4rail-health-monitor \
                   ee-inv \
                   python3-modules \
                   python3-venv \
