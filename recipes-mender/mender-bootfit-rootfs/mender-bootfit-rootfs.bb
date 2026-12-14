@@ -65,7 +65,9 @@ FILES:${PN} += " \
     ${sysconfdir}/mender/bootfit-rootfs.conf \
 "
 
+# ci4rail-health-monitor provides ci4rail-health-status for commit gating.
 RDEPENDS:${PN} += " \
+    ci4rail-health-monitor \
     mender-flash \
     u-boot-fw-utils \
     util-linux-findfs \
