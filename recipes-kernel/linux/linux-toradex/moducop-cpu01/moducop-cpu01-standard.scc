@@ -14,3 +14,4 @@ include eth2.cfg
 include general.cfg
 include ignition.cfg
 include watchdog.cfg
+include pstore.cfg
